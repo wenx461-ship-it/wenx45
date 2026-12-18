@@ -1,0 +1,635 @@
+
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#237e82">
+<title>肺癌術後居家傷口照護</title>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:Arial,"Noto Sans TC",sans-serif;background:#f1f6f6;color:#263b40}
+header{background:#237e82;color:white;padding:22px 16px;text-align:center}
+header h2{margin:0 0 6px}
+main{max-width:650px;margin:auto;padding:16px}
+nav{display:flex;flex-wrap:wrap;gap:7px;margin-bottom:15px}
+button{border:0;border-radius:9px;padding:11px 14px;background:#e1eeee;color:#20585a;font-weight:bold;cursor:pointer}
+button.active,.primary{background:#237e82;color:white}
+.card{background:white;padding:17px;border-radius:14px;margin-bottom:14px;box-shadow:0 2px 8px #0000000c}
+h3{margin-top:0;color:#237e82}
+input,select,textarea{width:100%;padding:11px;margin:7px 0 13px;border:1px solid #ccd9d9;border-radius:8px;font-size:16px}
+label{font-size:14px;font-weight:bold}
+.full{width:100%}
+img{max-width:100%;max-height:240px;object-fit:contain;border-radius:10px}
+.item{border-bottom:1px solid #eee;padding:12px 0}
+.notice{background:#fff4df;padding:13px;border-radius:10px;font-size:14px;line-height:1.7}
+.small{font-size:13px;color:#718080}
+.error{color:#c0392b}
+.success{color:#237e82}
+</style>
+</head>
+<body>
+<header>
+<h2>🩺 肺癌術後居家傷口照護</h2>
+<div>居家傷口追蹤與遠距關懷平台</div>
+</header>
+<main>
+<div id="content">
+<div class="card">正在連接雲端資料庫...</div>
+</div>
+</main>
+
+<script>
+// ==================================
+// 1. 填入自己的 Supabase 專案資料
+// ==================================
+const SUPABASE_URL="請填入你的Project_URL";
+const SUPABASE_KEY="請填入你的Publishable_Key";
+
+const db=window.supabase.createClient(
+  SUPABASE_URL,
+  SUPABASE_KEY
+);
+
+const $=id=>document.getElementById(id);
+
+let user=null;
+let profile=null;
+let tab="home";
+let photoFile=null;
+let subscription=null;
+
+function safe(s){
+return String(s||"").replace(/[&<>"']/g,c=>({
+"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"
+}[c]));
+}
+
+// ==================================
+// 2. 登入及註冊
+// ==================================
+function loginPage(){
+$("content").innerHTML=`
+<div class="card">
+<h3>🩺 肺癌術後居家照護</h3>
+<label>電子郵件</label>
+<input id="email" type="email" placeholder="請輸入電子郵件">
+<label>登入密碼</label>
+<input id="password" type="password" placeholder="請輸入密碼">
+<button class="primary full" onclick="login()">登入</button>
+<hr>
+<h3>建立病人帳號</h3>
+<label>姓名</label>
+<input id="newName" placeholder="請輸入姓名">
+<label>電子郵件</label>
+<input id="newEmail" type="email" placeholder="請輸入電子郵件">
+<label>密碼</label>
+<input id="newPassword" type="password" minlength="8" placeholder="至少8個字元">
+<button class="full" onclick="register()">註冊病人帳號</button>
+<p id="authStatus" class="small"></p>
+</div>
+<div class="notice">
+請使用自己的帳號登入。醫護人員帳號由系統管理者預先建立。
+</div>`;
+}
+
+async function login(){
+let email=$("email").value.trim();
+let password=$("password").value;
+let status=$("authStatus");
+
+let {error}=await db.auth.signInWithPassword({
+email,password
+});
+
+if(error){
+status.textContent="登入失敗："+error.message;
+return;
+}
+
+await start();
+}
+
+async function register(){
+let name=$("newName").value.trim();
+let email=$("newEmail").value.trim();
+let password=$("newPassword").value;
+
+if(!name||!email||password.length<8){
+alert("請填寫姓名、電子郵件及至少8位密碼");
+return;
+}
+
+let {error}=await db.auth.signUp({
+email,password,
+options:{
+data:{display_name:name}
+}
+});
+
+$("authStatus").textContent=error?
+"註冊失敗："+error.message:
+"註冊成功！如果系統要求電子郵件驗證，請先完成驗證，再登入。";
+}
+
+// ==================================
+// 3. 取得使用者身分
+// ==================================
+async function start(){
+
+let {data,error}=await db.auth.getUser();
+
+if(error||!data.user){
+user=null;
+profile=null;
+loginPage();
+return;
+}
+
+user=data.user;
+
+let {data:p,error:profileError}=await db
+.from("profiles")
+.select("*")
+.eq("id",user.id)
+.single();
+
+if(profileError||!p){
+alert("無法讀取使用者權限，請聯絡管理員。");
+await logout();
+return;
+}
+
+profile=p;
+tab=profile.role==="staff"?"dashboard":"home";
+
+subscribeUpdates();
+render();
+}
+
+// ==================================
+// 4. 登出
+// ==================================
+async function logout(){
+if(subscription){
+await db.removeChannel(subscription);
+subscription=null;
+}
+
+await db.auth.signOut();
+user=null;
+profile=null;
+loginPage();
+}
+
+// ==================================
+// 5. 即時更新
+// ==================================
+function subscribeUpdates(){
+
+if(subscription){
+db.removeChannel(subscription);
+}
+
+subscription=db.channel("care-updates")
+.on("postgres_changes",{
+event:"*",
+schema:"public",
+table:"wound_records"
+},()=>render())
+.on("postgres_changes",{
+event:"*",
+schema:"public",
+table:"messages"
+},()=>render())
+.subscribe();
+}
+
+// ==================================
+// 6. 畫面切換
+// ==================================
+function render(){
+
+if(!user||!profile){
+loginPage();
+return;
+}
+
+let staff=profile.role==="staff";
+
+let tabs=staff?[
+["dashboard","照護總覽"],
+["records","傷口紀錄"],
+["messages","病人詢問"]
+]:[
+["home","首頁"],
+["upload","傷口上傳"],
+["diary","照護日記"],
+["chat","線上詢問"],
+["education","換藥教學"]
+];
+
+$("content").innerHTML=`
+<div class="card">
+歡迎，${safe(profile.display_name||user.email)}
+<span style="float:right">${staff?"🏥 醫護人員":"❤️ 病人"}</span>
+</div>
+<nav>
+${tabs.map(t=>`
+<button class="${tab===t[0]?'active':''}"
+onclick="tab='${t[0]}';render()">${t[1]}</button>
+`).join("")}
+<button onclick="logout()">登出</button>
+</nav>
+<div id="page"></div>
+`;
+
+let html="";
+
+if(tab==="home")html=`
+<div class="card">
+<h3>您好 ❤️</h3>
+<p>歡迎使用肺癌術後居家照護平台。</p>
+<button class="primary full" onclick="tab='upload';render()">＋ 新增傷口紀錄</button>
+</div>
+<div class="notice">
+若傷口紅腫惡化、膿液、發燒、持續出血或傷口裂開，請儘速聯絡醫療團隊。
+</div>`;
+
+if(tab==="upload")html=`
+<div class="card">
+<h3>📷 傷口照片及狀況紀錄</h3>
+<label>選擇照片</label>
+<input type="file" id="photo" accept="image/*" onchange="preview(this)">
+<div id="preview"></div>
+
+<label>紀錄日期</label>
+<input type="date" id="date" value="${new Date().toISOString().slice(0,10)}">
+
+<label>疼痛程度（0～10）</label>
+<input type="number" id="pain" min="0" max="10" value="2">
+
+<label>傷口外觀</label>
+<select id="appearance">
+<option>看起來正常</option>
+<option>有些紅腫</option>
+<option>有滲液</option>
+<option>有出血</option>
+<option>傷口裂開</option>
+<option>其他異常</option>
+</select>
+
+<label>是否發燒</label>
+<select id="fever">
+<option>沒有</option><option>有</option><option>不確定</option>
+</select>
+
+<label>換藥情形</label>
+<select id="dressing">
+<option>已完成換藥</option>
+<option>尚未換藥</option>
+<option>由家人協助</option>
+</select>
+
+<label>其他說明</label>
+<textarea id="notes" rows="3"></textarea>
+<button class="primary full" onclick="saveRecord()">上傳並儲存</button>
+<p id="saveStatus" class="small"></p>
+</div>`;
+
+if(tab==="education")html=`
+<div class="card">
+<h3>🧼 居家換藥教學</h3>
+<p>① 換藥前確實洗手。</p>
+<p>② 準備醫護人員指定的換藥用品。</p>
+<p>③ 依照出院指導移除舊敷料。</p>
+<p>④ 觀察傷口是否有紅腫、疼痛或滲液。</p>
+<p>⑤ 依照醫囑清潔並覆蓋新敷料。</p>
+<p>⑥ 完成後記錄傷口狀況。</p>
+</div>`;
+
+if(tab==="diary"||tab==="records")html=`
+<div class="card">
+<h3>${staff?"🏥 全部病人傷口紀錄":"📖 我的傷口恢復日記"}</h3>
+<div id="recordList">載入紀錄中...</div>
+</div>`;
+
+if(tab==="chat"||tab==="messages")html=`
+<div class="card">
+<h3>${staff?"🏥 病人詢問":"💬 詢問醫護人員"}</h3>
+<div id="messageList">載入訊息中...</div>
+${staff?"":`
+<textarea id="question" placeholder="請輸入您的問題"></textarea>
+<button class="primary full" onclick="sendMessage()">傳送問題</button>
+`}
+</div>
+<div class="notice">緊急症狀請直接就醫，不要等待線上回覆。</div>`;
+
+if(tab==="dashboard")html=`
+<div class="card">
+<h3>🏥 醫護管理中心</h3>
+<div id="stats">載入資料中...</div>
+</div>`;
+
+$("page").innerHTML=html;
+
+if(tab==="diary"||tab==="records")loadRecords();
+if(tab==="chat"||tab==="messages")loadMessages();
+if(tab==="dashboard")loadStats();
+}
+
+// ==================================
+// 7. 照片預覽
+// ==================================
+function preview(el){
+photoFile=el.files[0];
+
+if(!photoFile)return;
+
+if(!photoFile.type.startsWith("image/")){
+alert("請選擇圖片檔案");
+photoFile=null;
+el.value="";
+return;
+}
+
+if(photoFile.size>5*1024*1024){
+alert("照片請小於5MB");
+photoFile=null;
+el.value="";
+return;
+}
+
+let reader=new FileReader();
+reader.onload=()=>{
+$("preview").innerHTML=`<img src="${reader.result}">`;
+};
+reader.readAsDataURL(photoFile);
+}
+
+// ==================================
+// 8. 上傳傷口紀錄至雲端
+// ==================================
+async function saveRecord(){
+
+let pain=Number($("pain").value);
+
+if(!Number.isInteger(pain)||pain<0||pain>10){
+alert("疼痛分數請輸入0至10");
+return;
+}
+
+let status=$("saveStatus");
+status.textContent="正在上傳...";
+
+let photoPath=null;
+
+try{
+
+if(photoFile){
+
+let ext=photoFile.name.split(".").pop().toLowerCase();
+if(!["jpg","jpeg","png","webp"].includes(ext)){
+throw new Error("照片格式僅支援 JPG、PNG、WebP");
+}
+
+let path=user.id+"/"+crypto.randomUUID()+"."+ext;
+
+let {error}=await db.storage
+.from("wound-photos")
+.upload(path,photoFile,{
+contentType:photoFile.type,
+upsert:false
+});
+
+if(error)throw error;
+
+photoPath=path;
+}
+
+let appearance=$("appearance").value;
+let fever=$("fever").value;
+
+let {error}=await db.from("wound_records").insert({
+patient_id:user.id,
+record_date:$("date").value,
+pain,
+appearance,
+fever,
+dressing:$("dressing").value,
+notes:$("notes").value,
+photo_path:photoPath
+});
+
+if(error)throw error;
+
+photoFile=null;
+alert("傷口紀錄已成功儲存至雲端！");
+tab="diary";
+render();
+
+}catch(e){
+status.textContent="儲存失敗："+e.message;
+}
+}
+
+// ==================================
+// 9. 讀取傷口紀錄
+// ==================================
+async function loadRecords(){
+
+let query=db.from("wound_records")
+.select("*")
+.order("created_at",{ascending:false});
+
+let {data,error}=await query;
+
+let list=$("recordList");
+if(!list)return;
+
+if(error){
+list.textContent="讀取失敗："+error.message;
+return;
+}
+
+if(!data.length){
+list.textContent="目前尚無傷口紀錄。";
+return;
+}
+
+list.innerHTML="";
+
+for(let r of data){
+
+let imageHTML="";
+
+if(r.photo_path){
+let {data:photo}=await db.storage
+.from("wound-photos")
+.createSignedUrl(r.photo_path,300);
+
+if(photo){
+imageHTML=`<img src="${photo.signedUrl}" alt="傷口照片">`;
+}
+}
+
+let item=document.createElement("div");
+item.className="item";
+
+item.innerHTML=`
+<b>${safe(r.record_date)}</b>
+<p>病人帳號：${safe(r.patient_id)}</p>
+<p>傷口：${safe(r.appearance)}</p>
+<p>疼痛：${r.pain}/10｜發燒：${safe(r.fever)}</p>
+<p>換藥：${safe(r.dressing)}</p>
+<p>${safe(r.notes)}</p>
+${imageHTML}
+`;
+
+list.appendChild(item);
+}
+}
+
+// ==================================
+// 10. 傳送病人問題
+// ==================================
+async function sendMessage(){
+
+let question=$("question").value.trim();
+if(!question)return;
+
+let {error}=await db.from("messages").insert({
+patient_id:user.id,
+question
+});
+
+if(error){
+alert("傳送失敗："+error.message);
+return;
+}
+
+render();
+}
+
+// ==================================
+// 11. 讀取留言
+// ==================================
+async function loadMessages(){
+
+let {data,error}=await db.from("messages")
+.select("*")
+.order("created_at",{ascending:false});
+
+let list=$("messageList");
+if(!list)return;
+
+if(error){
+list.textContent="讀取失敗："+error.message;
+return;
+}
+
+if(!data.length){
+list.textContent="目前沒有訊息。";
+return;
+}
+
+list.innerHTML="";
+
+data.forEach(m=>{
+
+let item=document.createElement("div");
+item.className="item";
+
+item.innerHTML=`
+<b>${profile.role==="staff"?"病人帳號："+safe(m.patient_id):"我的問題"}</b>
+<p>🙋 ${safe(m.question)}</p>
+${m.reply?`
+<p>🏥 醫護回覆：${safe(m.reply)}</p>
+`:(profile.role==="staff"?`
+<textarea id="reply-${m.id}" placeholder="輸入醫護回覆"></textarea>
+<button onclick="replyMessage('${m.id}')">送出回覆</button>
+`:"等待醫護人員回覆...")}
+`;
+
+list.appendChild(item);
+});
+}
+
+// ==================================
+// 12. 醫護人員回覆
+// ==================================
+async function replyMessage(id){
+
+let input=$("reply-"+id);
+let value=input.value.trim();
+
+if(!value)return;
+
+let {error}=await db.from("messages")
+.update({
+reply:value,
+replied_at:new Date().toISOString()
+})
+.eq("id",id);
+
+if(error){
+alert("回覆失敗："+error.message);
+return;
+}
+
+alert("已成功回覆病人");
+loadMessages();
+}
+
+// ==================================
+// 13. 醫護總覽
+// ==================================
+async function loadStats(){
+
+let [records,messages]=await Promise.all([
+db.from("wound_records").select("id,appearance,fever"),
+db.from("messages").select("id,reply")
+]);
+
+if(records.error||messages.error){
+$("stats").textContent="無法讀取統計資料";
+return;
+}
+
+let alerts=records.data.filter(r=>
+r.appearance!=="看起來正常"||r.fever==="有"
+).length;
+
+let pending=messages.data.filter(m=>!m.reply).length;
+
+$("stats").innerHTML=`
+<p>傷口紀錄總數：${records.data.length}</p>
+<p>待關注紀錄：${alerts}</p>
+<p>待回覆問題：${pending}</p>
+`;
+}
+
+// ==================================
+// 14. 自動恢復登入狀態
+// ==================================
+db.auth.onAuthStateChange((event,session)=>{
+if(event==="SIGNED_OUT"){
+user=null;
+profile=null;
+loginPage();
+}
+});
+
+(async()=>{
+let {data}=await db.auth.getSession();
+
+if(data.session){
+await start();
+}else{
+loginPage();
+}
+})();
+</script>
+</body>
+</html>
